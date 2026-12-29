@@ -172,6 +172,11 @@ impl Core {
         let budget = Duration::from_millis(op.deadline.saturating_sub(now()));
         let run = async {
             let schedule = create_stage("api.schedule");
+            #[cfg(test)]
+            self.ops
+                .calls
+                .bind
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let host = match finish_stage(schedule, self.scheduler.bind(op).await) {
                 Ok(Placement::Bound(host)) => host,
                 Ok(Placement::Replay(reply)) => return reply,
@@ -189,7 +194,14 @@ impl Core {
             let parent = rpc.as_ref().map(Span::traceparent).unwrap_or(trace);
             let item = op.submit(runtime, parent);
             let delivery = match item {
-                Ok(item) => self.client.submit(&host, item).await,
+                Ok(item) => {
+                    #[cfg(test)]
+                    self.ops
+                        .calls
+                        .submit
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.client.submit(&host, item).await
+                }
                 Err(error) => Err(error),
             };
             let delivery = finish_stage(rpc, delivery)?;
