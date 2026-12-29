@@ -350,11 +350,10 @@ async fn build_config(
         // The share directory and payload describe one resolved mount kind.
         // Single files get an isolated staged directory; managed subdirectories
         // stay inside the volume payload and are pinned by the guest.
-        let (share_dir, payload, needs_grant) = match &vol.kind {
-            ResolvedShareKind::Directory => (
+        let (share_dir, payload) = match &vol.kind {
+            ResolvedShareKind::Directory | ResolvedShareKind::ManagedDirectory => (
                 vol.host_path.clone(),
                 crate::volumes::ContainerMountPayload::WholeDirectory,
-                false,
             ),
             ResolvedShareKind::SingleFile { file_name } => {
                 let staging_dir = layout.single_file_dir(&vol.tag, aggregate);
@@ -364,28 +363,20 @@ async fn build_config(
                     crate::volumes::ContainerMountPayload::SingleFile {
                         file_name: file_name.clone(),
                     },
-                    aggregate,
                 )
             }
-            ResolvedShareKind::ManagedDirectory => (
-                vol.host_path.clone(),
-                crate::volumes::ContainerMountPayload::WholeDirectory,
-                true,
-            ),
             ResolvedShareKind::ManagedSubDirectory { sub_path } => (
                 vol.host_path.clone(),
                 crate::volumes::ContainerMountPayload::ManagedSubDirectory {
                     sub_path: sub_path.clone(),
                     create_missing: vol.create_missing,
                 },
-                true,
             ),
         };
-        if needs_grant {
-            volume_access.push(crate::jailer::PathAccess {
-                path: share_dir.clone(),
-                writable: !vol.read_only,
-            });
+        if let Some(grant) =
+            resolved_share_access_grant(&vol.kind, &share_dir, vol.read_only, aggregate)
+        {
+            volume_access.push(grant);
         }
         container_mgr.add_volume(
             container_id.as_str(),
@@ -829,6 +820,26 @@ async fn spawn_vm(
     Ok(VmHandle::start(&controller, config).await?)
 }
 
+fn resolved_share_access_grant(
+    kind: &crate::litebox::init::types::ResolvedShareKind,
+    share_dir: &std::path::Path,
+    read_only: bool,
+    aggregate: bool,
+) -> Option<crate::jailer::PathAccess> {
+    use crate::litebox::init::types::ResolvedShareKind;
+
+    let needs_grant = match kind {
+        ResolvedShareKind::Directory
+        | ResolvedShareKind::ManagedDirectory
+        | ResolvedShareKind::ManagedSubDirectory { .. } => true,
+        ResolvedShareKind::SingleFile { .. } => aggregate,
+    };
+    needs_grant.then(|| crate::jailer::PathAccess {
+        path: share_dir.to_path_buf(),
+        writable: !read_only,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,5 +1238,62 @@ mod tests {
         maybe_disable_hotplug_for_cmdline_budget(&box_id, &mut spec, &options, || Ok(Some(1024)))
             .unwrap();
         assert_eq!(spec.hotplug_mib, 3584);
+    }
+
+    #[test]
+    fn resolved_share_access_grant_includes_canonical_directories() {
+        use crate::litebox::init::types::ResolvedShareKind;
+
+        let dir = PathBuf::from("/srv/real-data");
+        let shape = |g: Option<crate::jailer::PathAccess>| g.map(|pa| (pa.path, pa.writable));
+        assert_eq!(
+            shape(resolved_share_access_grant(
+                &ResolvedShareKind::Directory,
+                &dir,
+                false,
+                false
+            )),
+            Some((dir.clone(), true))
+        );
+        assert_eq!(
+            shape(resolved_share_access_grant(
+                &ResolvedShareKind::Directory,
+                &dir,
+                true,
+                false
+            )),
+            Some((dir.clone(), false))
+        );
+        assert_eq!(
+            shape(resolved_share_access_grant(
+                &ResolvedShareKind::ManagedDirectory,
+                &dir,
+                false,
+                false
+            )),
+            Some((dir.clone(), true))
+        );
+        assert_eq!(
+            shape(resolved_share_access_grant(
+                &ResolvedShareKind::ManagedSubDirectory {
+                    sub_path: "sub".into(),
+                },
+                &dir,
+                true,
+                false
+            )),
+            Some((dir.clone(), false))
+        );
+        let single = ResolvedShareKind::SingleFile {
+            file_name: "cfg.json".into(),
+        };
+        assert_eq!(
+            shape(resolved_share_access_grant(&single, &dir, false, false)),
+            None
+        );
+        assert_eq!(
+            shape(resolved_share_access_grant(&single, &dir, false, true)),
+            Some((dir, true))
+        );
     }
 }
